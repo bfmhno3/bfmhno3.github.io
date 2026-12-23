@@ -38,7 +38,7 @@ export type SiteConfig = {
 	googleSiteVerification?: string; // Google Search Console 验证码
 	bingSiteVerification?: string; // Bing Webmaster Tools 验证码
 
-	lang: "en" | "zh_CN" | "zh_TW" | "ja" | "ru" | "ko";
+	lang: "en" | "zh_CN" | "zh_TW" | "ja" | "ru" | "ko" | "es";
 
 	themeColor: {
 		hue: number;
