@@ -55,7 +55,14 @@ Formatting and naming are mandatory. Language-feature restrictions (such as the 
 - **Includes**: related header, C system, C++ standard, other libraries, project; blank line between groups, alphabetical within. Header guards `PROJECT_PATH_FILE_H_`, not `#pragma once`.
 - **Idioms**: no `using namespace`; `nullptr`, `enum class`, `constexpr`, `override`, `= default`, `= delete`, `explicit` on single-argument constructors, `static_cast` over C-style casts.
 - **Comments**: `//`. Doc comments sit above the declaration and describe its contract.
-- **Verification**: `clang-format --style=Google`, `clang-tidy`. Compile with `-Wall -Wextra`.
+- **Verification**: compile with `-Wall -Wextra`, then run the commands below. All three report no warnings, except in code that breaks a rule on purpose.
+
+```bash
+clang-format --style=Google --dry-run --Werror <files>
+clang-tidy --quiet \
+  --checks='-*,bugprone-*,clang-analyzer-*,google-*,performance-*' \
+  <files> -- -std=c++20
+```
 
 ## Python: PEP 8
 

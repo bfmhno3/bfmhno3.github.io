@@ -66,6 +66,7 @@ A beginner compares their terminal with the page line by line. A missing line re
 - Name the values that differ on the reader's machine (paths, PIDs, hashes, times) the first time they appear, and again only where a difference could be mistaken for an error.
 - When a step commonly fails, show the real error and its fix next to that step.
 - Cut output only when it is both longer than about 200 lines and repetitive. Replace the cut with a line such as `...（省略 37 行，都是 ok）`, and keep the first and last lines.
+- A summary table next to an output shows what the output does not: the winner, a ratio, a complexity. Compute ratios from the pasted output, and do not copy its raw values into the table.
 
 The site collapses every code block of 15 lines or more to a preview, so length costs the reader nothing. Add `nocollapse` to the fence (`text nocollapse`) for output of up to about 40 lines that the reader must compare in full.
 
@@ -92,17 +93,19 @@ The body shows the parts it explains and links to the rest. State the location o
 
 Gist procedure:
 
-1. Put the final files in one directory, run them from there, and check that they contain no secrets or private paths.
-2. Show the owner the file list and the command below, and wait for confirmation. A Gist is published under the owner's account.
-3. Create it, then read its revision:
+1. Put the final files in one directory, run them from there, paste that output, and check that the files contain no secrets or private paths.
+2. Until the Gist exists, write `GIST_ID` and `GIST_REVISION` in the post's links and download commands. The post cannot be published in this state.
+3. Show the owner the file list, the check results, and the command below, and wait for confirmation. A Gist is published under the owner's account.
+4. Create it, then read its revision:
 
 ```bash
 gh gist create --public --desc "<title> https://bfmhno3.github.io/posts/<slug>/" <files>
 gh api gists/<id> --jq '.history[0].version'
 ```
 
-4. Link the pinned revision, `https://gist.github.com/bfmhno3/<id>/<revision>`, as a plain link: it works without JavaScript, and site search indexes it.
-5. After `gh gist edit`, rerun the post's commands and update the revision in the link.
+5. Replace the placeholders. Link the pinned revision, `https://gist.github.com/bfmhno3/<id>/<revision>`, as a plain link: it works without JavaScript, and site search indexes it. The download command uses `https://gist.githubusercontent.com/bfmhno3/<id>/raw/<revision>/<file>`.
+6. Run the post's commands in an empty directory, starting with the download, and confirm with `cmp` that the file equals the one from step 1. The output pasted in step 1 then stays.
+7. After `gh gist edit`, rerun the post's commands, and update the output and the revision in the link.
 
 ### Several languages
 
@@ -314,7 +317,7 @@ If the project has a manifest with a version, add the command that updates it to
 - [ ] I ran every command in the post, in order, in a clean directory, and pasted the output unedited.
 - [ ] Every section serves the one question of the post, and the body has at most ten `##` sections.
 - [ ] No output is missing or shortened, and no prose restates it.
-- [ ] The Gist or repository link is pinned and public.
+- [ ] The Gist or repository link is pinned and public, and no `GIST_ID` or `GIST_REVISION` is left.
 - [ ] Equal alternatives are in code groups with the same labels, values, and order.
 - [ ] The opening shows a concrete result, and the ending does not recap.
 - [ ] Versions and numbers in the prose match the pasted output.

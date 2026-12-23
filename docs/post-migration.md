@@ -4,9 +4,12 @@ How to bring an existing post under `src/content/posts/` to the structure in [wr
 
 ## Procedure
 
-1. Migrate one post at a time, one commit per post. Convert quotes in a separate commit.
+1. Migrate one post at a time, in two commits: first the structure, then the quotes. Until the second commit, the whole post keeps straight quotes, including sentences you write or rewrite. This is a temporary exception to the quote rule in `AGENTS.md`; push both commits together.
 2. Run the checks below on that post and confirm each hit by reading the section. They match text, so they report false positives (a `## ` comment inside a code block, for example) and miss variants.
-3. Move code and output unchanged. When a block needs new or longer output, rerun the command at the tag the post links to, and paste the result.
+3. Move code and output unchanged as long as they are correct. When a block needs new or longer output:
+   - In a series, rerun the command at the tag the post links to, and paste the result.
+   - A standalone post has no tag. Rerun the final source with the toolchain stated in `环境`, and take every output and number in the post from that run. A range over several runs says how many runs it covers.
+   - When the old code is wrong or breaks [code-style.md](code-style.md), fix it before the rerun and tell the owner what changed. The fix, the new output, and the new numbers belong to the structure commit.
 4. Before renaming a heading, find the links to its anchor:
 
 ```bash
@@ -19,7 +22,7 @@ rg -n '/posts/<slug>/#|\]\(#' src/content/posts
 
 | Old | New |
 | --- | --- |
-| Numbered headings: `## 1. ...`, `### 2.4 ...`, `## 一、...` | Remove the number. Fix sentences that refer to it |
+| Numbered or lettered headings: `## 1. ...`, `### 2.4 ...`, `## 一、...`, `### A. ...` | Remove the number or letter. Fix sentences that refer to it, such as `见 G 节` |
 | `前言`, `引言` | Drop the heading; the text becomes the opening |
 | `总结`, `写在最后` | Delete the recap. Keep a next step or an open question under a heading that names it |
 | `让我意外的事` and variants | Move each item to the section where it happens. Delete it if that section already says it |
@@ -38,8 +41,10 @@ rg -n '/posts/<slug>/#|\]\(#' src/content/posts
 Run from `src/content/posts/`. Replace `.` or `*.md` with a file name to check one post.
 
 ```bash
-# Numbered headings
-rg -n '^#{2,3} ([0-9]+(\.[0-9]+)*[.、 ]|[一二三四五六七八九十]+、)' .
+# Numbered and lettered headings
+rg -n '^#{2,3} ([0-9]+(\.[0-9]+)*[.、 ]|[A-Z]\.[0-9]* |[一二三四五六七八九十]+、)' .
+# References to numbered or lettered sections
+rg -n '([0-9A-Z]|第[一二三四五六七八九十]+) ?节([^点]|$)' .
 # Introduction and recap headings
 rg -n '^#{2,3} (前言|引言|总结|写在最后)$' .
 # Collected surprises
@@ -59,4 +64,4 @@ for f in *.md; do
 done
 ```
 
-The rows for `本篇检查点`, `下一篇`, and the series map have no reliable pattern. Check them by reading. The quote check also reports inline code and HTML attributes.
+The rows for `本篇检查点`, `下一篇`, and the series map have no reliable pattern. Check them by reading. The reference check also reports sections of papers and books. The quote check also reports inline code and HTML attributes.
