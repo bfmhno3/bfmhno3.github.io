@@ -2,7 +2,8 @@
 title: "ARMv7-A 指令体系全解：数据处理、访存、分支与同步"
 commentId: "post:armv7-a-isa"
 published: "2026-04-05 16:20:00 +08:00"
-description: "以 I.MX6ULL（ARM Cortex-A7）为背景，从物理本质出发，系统梳理 ARMv7-A 指令集的核心要点：定长 32 位指令结构与条件执行机制、16 个核心寄存器的 AAPCS 调用规范，以及数据处理、内存访问、分支控制、系统状态和原子同步五大类指令的功能与应用场景。"
+updated: 2026-12-23
+description: "我用 GCC 16.2.0 为 i.MX6ULL 的 Cortex-A7 内核编译了一组小程序，在 QEMU 11.1.2 里逐条看指令改了哪些寄存器、标志位和内存。读完能看懂编译器生成的 ARM 反汇编。"
 category: Note
 tags:
   - ARM
@@ -12,310 +13,998 @@ draft: false
 comment: true
 ---
 
-I.MX6ULL 的核心是 ARM Cortex-A7，它基于 ARMv7-A 架构。
+i.MX6ULL 的内核是 ARM Cortex-A7，架构是 ARMv7-A。我想做到这样一件事：在它的反汇编里随便指一条指令，都能说出执行之后哪些寄存器、标志位和内存变了。于是我写了一个函数，把数组里的正数加起来，GCC 给出的循环只有 5 条指令：
 
-要真正理解指令集，就不能只是背诵汇编手册，而是要回答一个核心问题：如果不看代码，只看电路，CPU 在做什么？
-
-本质上，每一条指令都是对 CPU 内部寄存器状态或外部**总线**（内存/外设）的一次**原子操作**。
-
-> [!NOTE]
-> **总线**（Bus）通俗理解就是主板上的 "高速公路"。它的硬件本质则是一组并排的导线，通过这组导线，连接 CPU 内部各部分或连接 CPU 和外设。
->
-> 总线分为**数据总线**（传数据）、**地址总线**（告诉内存我要读哪一个单元）和**控制总线**（读还是写）。
-
-> [!NOTE]
-> **原子操作**（Atomic Operation）通俗理解就是，要么做完，要么完全不做，中间绝不允许被打断的操作。
->
-> 在 ARM 中，单条读写指令通常是原子的，但 "读-改-写" 三步操作默认不是原子的，需要特殊指令（`ldrex` / `strex`） 保证。
-
-## 1. 物理本质
-
-在 ARM 状态下（Cortex-A7 上电默认状态），每一条指令都是严格的 32 位（4 字节）二进制码。
-
-与 x86（变长指令）不同，ARM 的定长指令让译码器设计更加简洁高效。一条典型的 ARM 指令在物理电路上被切割为以下结构：
-
-```bash
-Instruction = [Codition Code (4 bits)] + [OpCode & Flags] + [Operands (Registers/Immediates)]
+```text
+  14:	e4932004 	ldr	r2, [r3], #4
+  18:	e3520000 	cmp	r2, #0
+  1c:	c0800002 	addgt	r0, r0, r2
+  20:	e1530001 	cmp	r3, r1
+  24:	1afffffa 	bne	14 <sum_positive+0x14>
 ```
 
-### 1.1 核心差异：条件执行（Conditional Execution）
+C 代码里的 `if (a[i] > 0)` 没有变成跳转，它缩成了 `addgt` 末尾的两个字母。`i++` 也没有自己的加法指令，它藏在 `ldr` 方括号外面的 `#4` 里。这篇从这个循环出发，把每种写法都编译、运行一遍，再补上循环里没有的函数调用、系统调用和原子操作。
+
+## 环境
+
+- 主机：x86-64，NixOS，Linux 6.18.70
+- 交叉工具链：GCC 16.2.0，Binutils 2.46，目标是 `armv7l-unknown-linux-gnueabihf`
+- 模拟器：QEMU 11.1.2，用 `qemu-arm` 运行 ARM 的 Linux 程序，用 `qemu-system-arm` 模拟整块 i.MX6UL 开发板
+
+i.MX6UL 和 i.MX6ULL 用的都是 Cortex-A7，Linux 源码里的 `imx6ull.dtsi` 直接包含 `imx6ul.dtsi`。我没有在真板子上跑这些程序。QEMU 能告诉我指令的结果，不能告诉我它在 Cortex-A7 上花几个周期，所以下文不谈快慢。
+
+用 Nix 可以得到同一个版本的工具：
+
+```bash
+rev=23bf3288d87fd6d46b0f2ef6e7050b770839f5d6
+nix shell \
+  "github:NixOS/nixpkgs/${rev}#pkgsCross.armv7l-hf-multiplatform.stdenv.cc" \
+  "github:NixOS/nixpkgs/${rev}#qemu"
+```
 
-这是 ARM 架构最吸引人的设计之一。几乎每一条指令的高 4 位（Bits 31-28）都是条件码。这意味着：**任何指令都可以是条件跳转指令的变体**。
+编译和反汇编的命令很长，我在这个 shell 里定义了两个函数，后面都用它们：
 
-| 条件后缀 | 标志位要求（CPSR） | 解释                | 汇编举例                                          | C 语言映射     |
-| -------- | ------------------ | ------------------- | ------------------------------------------------- | -------------- |
-| eq       | `Z == 1`           | Equal（相等）       | `addeq r0, r1, r2`<br />（如果相等，则相加）      | `if (a == b)`  |
-| ne       | `Z == 0`           | Not Equal（不想等） | `movne r0, #1`<br />（如果不等，则赋值）          | `if (a != b)`  |
-| al       | Ignored            | Always（默认）      | `add r0, r1, r2`<br />（指令不写后缀默认就是 AL） | （无条件执行） |
-| gt/lt    |                    | 大于 / 小于         | `subgt ...`                                       | `>` 或 `<`     |
+```bash
+acc() {
+  armv7l-unknown-linux-gnueabihf-gcc -O2 -Wall -Wextra \
+    -marm -march=armv7ve+simd -mtune=cortex-a7 -fomit-frame-pointer "$@"
+}
+dis() { armv7l-unknown-linux-gnueabihf-objdump -d "$@"; }
+```
 
-## 2. 寄存器模型
+三个参数会影响你看到的指令：
+
+- `-marm`：生成 32 位定长的 ARM 指令。ARMv7-A 还有一套 16 位和 32 位混排的 Thumb-2 编码，最后一节再看。
+- `-march=armv7ve+simd`：Cortex-A7 支持的指令集，比基本的 `armv7-a` 多了硬件除法。
+- `-fomit-frame-pointer`：Nixpkgs 的 GCC 默认保留帧指针，每个函数会多出几条和本文无关的指令。
+
+所有文件放在同一个目录里，完整内容都在正文中。汇编文件的伪指令和注释写法见 [GNU 汇编指南](/posts/gnu-assembly/)。
+
+## 一个循环，把正数加起来
+
+`sum.c`：
+
+```c
+int sum_positive(const int *a, int n)
+{
+	int sum = 0;
 
-在执行指令前，必须知道指令操作的对象。I.MX6ULL 是 Load/Store 架构。
+	for (int i = 0; i < n; i++)
+		if (a[i] > 0)
+			sum += a[i];
+	return sum;
+}
+```
 
-- 原则：ALU（算术逻辑单元）只能处理**通用寄存器**中的数据。
-- 即不能对内存里的变量做运算，必须：搬运到寄存器 $\rightarrow$ 计算 $\rightarrow$ 搬回内存。
+```text nocollapse
+$ acc -c sum.c
+$ dis sum.o
 
-I.MX6ULL 有 16 个核心寄存器（R0-R15）：
+sum.o:     file format elf32-littlearm
 
-- R0-R12：通用寄存器。
-- R13（SP）：栈指针（当前的内存栈顶）。
-- R14（LR）：链接寄存器（保存函数调用的返回地址）。
-- R15（PC）：程序计数器（指向当前正在取指的地址）。**修改 PC 就是跳转**。
 
-在 ARM 开发中，寄存器最重要的属性是它的 AAPCS 角色（ARM Architecture Procedure Call Standard）。这决定了编译器如何使用它们。
+Disassembly of section .text:
+
+00000000 <sum_positive>:
+   0:	e3510000 	cmp	r1, #0
+   4:	da000008 	ble	2c <sum_positive+0x2c>
+   8:	e1a03000 	mov	r3, r0
+   c:	e3a00000 	mov	r0, #0
+  10:	e0831101 	add	r1, r3, r1, lsl #2
+  14:	e4932004 	ldr	r2, [r3], #4
+  18:	e3520000 	cmp	r2, #0
+  1c:	c0800002 	addgt	r0, r0, r2
+  20:	e1530001 	cmp	r3, r1
+  24:	1afffffa 	bne	14 <sum_positive+0x14>
+  28:	e12fff1e 	bx	lr
+  2c:	e3a00000 	mov	r0, #0
+  30:	e12fff1e 	bx	lr
+```
 
-| 寄存器 | 别名  | 硬件功能   | AAPCS                                              | 谁负责保存？       |
-| ------ | ----- | ---------- | -------------------------------------------------- | ------------------ |
-| R0     | a1    | 通用       | 参数 1 / 返回值                                    | 调用者（Caller）   |
-| R1     | a2    | 通用       | 参数 2 / 返回值（64 位时）                         | 调用者（Caller）   |
-| R2     | a3    | 通用       | 参数 3                                             | 调用者（Caller）   |
-| R3     | a4    | 通用       | 参数 4                                             | 调用者（Caller）   |
-| R4     | v1    | 通用       | 局部变量                                           | 被调用者（Callee） |
-| R5     | v2    | 通用       | 局部变量                                           | 被调用者（Callee） |
-| R6     | v3    | 通用       | 局部变量                                           | 被调用者（Callee） |
-| R7     | v4    | 通用       | 局部变量（在 Thumb 模式下常用做栈帧指针）          | 被调用者（Callee） |
-| R8     | v5    | 通用       | 局部变量                                           | 被调用者（Callee） |
-| R9     | v6/SB | 通用       | 局部变量（静态基址，平台相关）                     | 被调用者（Callee） |
-| R10    | v7    | 通用       | 局部变量                                           | 被调用者（Callee） |
-| R11    | v8/FP | 通用       | 帧指针（Frame Pointer）                            | 被调用者（Callee） |
-| R12    | IP    | 通用       | 过程调用中间寄存器（Intra-Procedure-call scratch） | 调用者（Caller）   |
-| R13    | SP    | 栈指针     | 指向当前栈顶（Stach Pointer）                      | -                  |
-| R14    | LR    | 链接寄存器 | 保存函数返回地址（Link Register）                  | -                  |
-| R15    | PC    | 程序计数器 | 指向取指地址（Program Counter）                    | -                  |
+每行依次是地址、机器码、指令。ARM 汇编的目的寄存器写在最左边，`str` 这类写内存的指令相反，源寄存器在左边。函数的两个参数 `a` 和 `n` 分别在 `r0` 和 `r1` 里，返回值也放在 `r0`。
 
-除此之外还有两个非常重要的特殊状态寄存器 CPSR 和 SPSR。
+|指令|执行之后改了什么|
+|:---|:---|
+|`cmp r1, #0`|只改标志位|
+|`ble 2c`|上次比较的结果是小于等于时，PC 变成 `0x2c`|
+|`add r1, r3, r1, lsl #2`|`r1 = r3 + r1 * 4`，也就是数组末尾的地址|
+|`ldr r2, [r3], #4`|先 `r2 = *r3`，再 `r3 += 4`|
+|`addgt r0, r0, r2`|上次比较的结果是大于时 `r0 += r2`，否则什么都不改|
+|`bne 14`|上次比较的结果是不相等时，PC 变成 `0x14`|
+|`bx lr`|PC 变成 `lr` 里的返回地址|
 
-| 寄存器 | 全称                            | 解释               | 关键位域                                                                                                         |
-| ------ | ------------------------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------- |
-| CPSR   | Current Program Status Register | 当前程序状态寄存器 | N, Z, C, V（条件标志位）<br />I, F（中断屏蔽位）<br />Mode（运行模式位：User, SVC, IRQ 等）                      |
-| SPSR   | Saved Program Status Register   | 备份程序状态寄存器 | 仅在异常模式下存在<br />当中断发生时，硬件自动把 CPSR 里的值拷贝到 SPSR<br />当中断返回时，再从 SPSR 恢复到 CPSR |
+表里只有 `ldr` 碰了内存。ARM 是 Load/Store 架构：算术指令只读写寄存器，内存里的变量要先用 `ldr` 搬进来，算完再用 `str` 搬回去。
 
-ARMv7-A 实际上不止上述的 18 个寄存器，还有**影子寄存器**（Banked Registers）。
+## 32 位里装了什么
 
-### 2.1 为什么要区分调用者保存和被调用者保存？
+每条 ARM 指令都是 4 字节。`add` 和 `addgt` 只差一个后缀，把它们汇编出来就能看到后缀放在哪里。`imm.s`：
 
-简单来说，这是 ARM 官方制定的规范，叫做 AAPCS（Procedure Call Standard for the ARM Architecture，ARM 架构过程调用标准）。ARM 公司不仅设计 CPU 硬件架构，还定义了软件应如何与这些硬件交互的 ABI（Application Binary Interface，应用程序二进制接口）。
+```asm
+	.syntax unified
+	add	r0, r0, r2
+	addgt	r0, r0, r2
+	mov	r0, #0xff0
+	mov	r0, #0x1234
+	mvn	r0, #0
+	ldr	r0, =0x12345678
+```
 
-制定这一规范的核心目的在于**统一标准**。它确保了二进制层面的兼容性——无论代码是使用 GCC 还是 ARM Compiler 编译的，只要遵循 AAPCS，它们就能无缝协作。你无需担心不同编译器在参数传递或堆栈管理上的差异，从而可以放心地调用第三方提供的预编译库。
+```text nocollapse
+$ acc -c imm.s
+$ dis imm.o
 
-当 Caller 调用 Callee 时，参数通过 R0-R3 传递。调用结束后，返回值通常保存在 R0 或 R0-R1 中。这就带来了一个问题：Callee 执行时不可避免地会使用寄存器，Caller 如何确保自己的数据不被覆盖？
+imm.o:     file format elf32-littlearm
 
-AAPCS 为此制定了明确的规范：
 
-- **易失性寄存器**（Volatile Registers, R0-R3, R12）：AAPCS 规定 Callee 可以随意修改它们。因此，如果 Caller 在 R0-R3 中存放了重要数据且在调用后仍需要使用，Caller 必须自己负责在调用前将它们压栈保存（Caller-saved）。
-- **非易失性寄存器**（Non-volatile Registers, R4-R11）：AAPCS 规定 Callee 必须保证函数返回时，这些寄存器的值与进入函数时完全一致。如果 Callee 内部需要使用 R4-R11，Callee 必须负责先将其压栈保存，并在返回前恢复（Callee-saved）。这样 Caller 就可以放心地将关键数据放在这里，无需担心被篡改。
+Disassembly of section .text:
 
-上述规则解决了函数间的协作问题，但**中断**（Interrupt）打破了这种默契。中断是异步突发的，主程序（Caller）根本不知道何时会被打断，因此无法预先保存 R0-R3 等易失性寄存器。
+00000000 <.text>:
+   0:	e0800002 	add	r0, r0, r2
+   4:	c0800002 	addgt	r0, r0, r2
+   8:	e3a00eff 	mov	r0, #4080	@ 0xff0
+   c:	e3010234 	movw	r0, #4660	@ 0x1234
+  10:	e3e00000 	mvn	r0, #0
+  14:	e51f0004 	ldr	r0, [pc, #-4]	@ 18 <.text+0x18>
+  18:	12345678 	.word	0x12345678
+```
 
-为了解决这个问题，ARM Cortex-M 架构引入了**硬件压栈**（Hardware Stacking）机制。当 CPU 响应中断时，硬件会自动将 Caller 上下文（包括 R0-R3、R12、LR、PC 和 xPSR）。这一过程无需软件干预。
+前两条的机器码是 `e0800002` 和 `c0800002`，只有最高的 4 位不同。把第一条拆开：
 
-因此，进入中断服务函数（ISR）后，寄存器已经被硬件保护好了。ISR 此时只需像普通函数一样，遵守 AAPCS 规则处理 R4-R11（即如果用到则保存）即可。这种硬件机制极大降低了中断延迟，也简化了软件设计。
+|位|值|含义|
+|:---|:---|:---|
+|31-28|`1110`|条件：总是执行|
+|27-25|`000`|第二操作数是寄存器|
+|24-21|`0100`|操作：`add`|
+|20|`0`|不改标志位|
+|19-16|`0000`|第一操作数：`r0`|
+|15-12|`0000`|目的寄存器：`r0`|
+|11-0|`000000000010`|第二操作数：`r2`|
 
-### 2.2 R12（IP）是干什么的？
+最高 4 位是条件码，`1110` 表示总是执行，`1100` 就是 `gt`。大多数 ARM 指令都有这个字段，所以大多数指令都能加条件后缀。
 
-它是一个被很多人容易忽略的寄存器，主要用于链接器（Linker）插入的代码。当你的程序非常大，`bl target` 跳转的目标太远（超过 $\pm 32\text{MB}$）时，`bl` 指令够不着。此时，链接器会自动插入一段小代码（Veneer/Trampoline），先跳转到 R12 指向的中转站，再由 R12 赋值给 PC 进行长跳转。
+### 立即数只有 12 位
 
-### 2.3 R15（PC）为什么有 +8 现象？
+第二操作数一共 12 位，放不下任意的 32 位常数。它拆成两部分：低 8 位是一个数，高 4 位乘以 2 是循环右移的位数。`mov r0, #0xff0` 的低 12 位是 `eff`，意思是把 `0xff` 循环右移 28 位，正好是 `0xff0`。
 
-在 ARM 状态（32 位指令）下，读取 PC 的值，通常是当前指令地址 + 8。这则是因为 CPU 的流水线（Pipeline）设计，当 CPU 执行当前指令时，取指单元已经在取下下条指令了（当前指令地址 +8 地址处）。
+凑不出来的常数，汇编器会报错。`bad_imm.s`：
 
-## 3. 指令集讲解
+```asm
+	mov	r0, #0x12345678
+```
 
-### 3.1 数据处理指令（Data Processing）
+```text
+$ acc -c bad_imm.s
+bad_imm.s: Assembler messages:
+bad_imm.s:1: Error: invalid constant (12345678) after fixup
+```
+
+有两种办法。一种是写 `ldr r0, =0x12345678`，汇编器把常数放在代码后面，再生成一条 `ldr` 去读它，上面输出的最后两行就是。另一种是分两次写，GCC 这次选的是后者。`const.c`：
+
+```c
+int magic(void)
+{
+	return 0x12345678;
+}
+```
+
+```text
+$ acc -c const.c
+$ dis const.o
+
+const.o:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00000000 <magic>:
+   0:	e3050678 	movw	r0, #22136	@ 0x5678
+   4:	e3410234 	movt	r0, #4660	@ 0x1234
+   8:	e12fff1e 	bx	lr
+```
+
+`movw` 写低 16 位，同时把高 16 位清零；`movt` 只写高 16 位，不动低 16 位。
 
-> [!NOTE]
-> **核心逻辑**：ALU 运算，结果写回寄存器，并可选更新 CPSR（如果指令后加 `s`，如 `adds`）
+### 读 PC 得到当前地址加 8
 
-#### 3.1.1 算术类
+上面 `imm.o` 里那条 `ldr r0, [pc, #-4]` 在地址 `0x14`，要读的常数在 `0x18`，偏移却是 -4。这是因为 `pc` 读出来不是 `0x14`。`pc.c`：
 
-|               指令               | 解释                                                 | 汇编举例                                                                         | C 语言映射                                |
-| :------------------------------: | ---------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------------------------------- |
-|         `add`<br />(Add)         | 加法。                                               | `add r0, r1, r2`<br />(`R0 = R1 + R2`)                      | `a = b + c;`                              |
-|      `sub`<br />(Subtract)       | 减法。                                               | `sub r0, r1, #1`<br />(`R0 = R1 - 1`)                              | `a = b - 1;`                              |
-|  `rsb`<br />(Reverse Substract)  | 逆向减法。<br />用于 R0 = 常数 - Rx 的场景。         | `rsb r0, r1, #0`<br />(`R0 = 0 - R1`)                              | `a = -b;`                                 |
-|   `adc`<br />(Add with Carry)    | 带进位加法。<br />用于实现 64 位加法的高 32 位运算。 | `adc r0, r1, r2`<br />(`R0 = R1 + R2 + Carry`)       | `(long long )a + (long long)b` 的高位部分 |
-| `sbc`<br />(Subtract with Carry) | 带借位减法。<br />用于 64 位减法。                   | `sbc r0, r1, r2`<br />(`R0 = R1 - R2 - !Carry`)      | 64 位减法的高位部分                       |
-|      `mul`<br />(Multiply)       | 32 位乘法（结果取低 32 位）                          | `mul r0, r1, r2`<br />(`R0 = R1 * R2`)                      | `int a = b * c;`                          |
-| `mla`<br />(Multiply Accumulate) | 乘法运算。<br />DSP 算法核心指令。                   | `mul r0, r1, r2, r3`<br />(`R0 = R1 * R2 +  R3`) | `a = (b * c) + d;`                        |
-|  `udiv`<br />(Unsigned Divide)   | 无符号除法。                                         | `udiv r0, r1, r2`                                                                | `unsigned a = b / c;`                     |
-|   `sdiv`<br />(Signed Divided)   | 有符号除法。                                         | `sdiv r0, r1, r2`                                                                | `int a = b / c;`                          |
+```c
+#include <stdio.h>
 
-#### 3.1.2 逻辑类
+int main(void)
+{
+	unsigned int here;
+	unsigned int pc;
 
-|           指令            | 解释                                                           | 汇编举例              | C 语言映射         |
-| :-----------------------: | -------------------------------------------------------------- | --------------------- | ------------------ |
-| `and`<br />(Logical AND)  | 按位与。<br />常用于**提取**某几位。                           | `and r0, r1, #0xff`   | `a = b & 0xff;`    |
-|  `orr`<br />(Logical OR)  | 按位或。<br />常用于**置位**（设为 1）。                       | `orr r0, r0, #(1<<3)` | `r0                | = (1 << 3);` |
-| `eor`<br />(Exclusive OR) | 按位异或。<br />常用于**翻转**某几位。                         | `eor r0, r0, #1`      | `a = b ^ 1;`       |
-|  `bic`<br />(Bit Clear)   | **位清除**。<br />`and` 的反向操作：`dest = op1 and (not op2)` | `bic r0, r0, #(1<<3)` | `r0 &= ~(1 << 3);` |
+	asm volatile(".balign	4\n"
+		     "1:	mov	%0, pc\n\t"
+		     "adr	%1, 1b"
+		     : "=r"(pc), "=r"(here));
+	printf("pc - address of the instruction = %u\n", pc - here);
+	return 0;
+}
+```
+
+```text
+$ acc pc.c -o pc
+$ qemu-arm -cpu cortex-a7 ./pc
+pc - address of the instruction = 8
+```
+
+`0x14 + 8 - 4` 就是 `0x18`。这个 8 据我所知来自早期 ARM 的三级流水线：一条指令执行时，取指已经走到后面第二条。现在的流水线早就不是三级了，但手册把加 8 写进了架构，所有处理器都得照办。
+
+objdump 会在注释里算好目标地址，平时不用自己加。
 
-#### 3.1.3 数据搬运
+## 标志位：cmp 写，条件后缀读
 
-| 指令                  | 解释                         | 汇编举例                                            | C 语言映射 |
-| --------------------- | ---------------------------- | --------------------------------------------------- | ---------- |
-| `mov`<br />(Move)     | 寄存器间传值，或立即数赋值。 | `mov r0, r1`                                        | `a = b;`   |
-| `mvn`<br />(Move Not) | **按位取反**后传送。         | `mvn r0, #0`<br />(`r0 = 0xffffffff`) | `a = ~0;`  |
+`cmp a, b` 计算 `a - b`，丢掉差，只把差的特征记到状态寄存器 CPSR 的最高 4 位：
 
-> [!WARNING]
-> ARM 指令是定长 32 位的。除去操作码和条件码，留给立即数的空间只有 12 位。并且这 12 位还不是直接存数字，而是被拆分位 8 位常数 + 4 位循环右移。
->
-> 这就意味着在向寄存器写入某些立即数时，例如 `mov r0, #0x12345678` 是会失败的，因为 `0x12345678` 这个立即数太乱了，无法通过 8 位常数 + 4 位循环右移凑出来。
->
-> 解决办法是使用 `ldr r0, =0x12345678`。此时，汇编器会悄悄在代码段的末尾（Literal Pool）找个地方放 `0x12345678`，然后把这条指令翻译成去那个地址读数据。
+- N：差的最高位是 1，按有符号数看是负数。
+- Z：差是 0。
+- C：减法没有借位，也就是按无符号数看 `a >= b`。
+- V：有符号溢出，这时 N 是反的。
 
-#### 3.1.4 比较指令
+`mrs` 能把 CPSR 读到普通寄存器里，我用它打印几组比较的结果。`flags.c`：
 
-> [!NOTE]
-> **不保存运算结果**，只更新 CPSR 的标志位（N, Z, C, V），为后面的条件执行做铺垫。
+```c
+#include <stdio.h>
+
+static void show_cmp(unsigned int a, unsigned int b)
+{
+	unsigned int cpsr;
+
+	asm volatile("cmp	%1, %2\n\t"
+		     "mrs	%0, cpsr"
+		     : "=r"(cpsr)
+		     : "r"(a), "r"(b)
+		     : "cc");
+	printf("cmp %#10x, %#10x -> N=%u Z=%u C=%u V=%u\n", a, b, cpsr >> 31,
+	       cpsr >> 30 & 1, cpsr >> 29 & 1, cpsr >> 28 & 1);
+}
 
-| 指令                          | 解释                                                       | 汇编举例                                                            | C 语言映射         |
-| ----------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------- | ------------------ |
-| `cmp`<br />(Compare)          | 本质是 `sub`。<br />比较大小。                             | `cmp r0, #5`<br />(`r0 - 5`，更新 Z 标志位)                  | `if (a >= 5)`      |
-| `tst`<br />(Test)             | 本质是 `and`。<br />测试某位是否为 1。                     | `tst r0, #(1<<3)`<br />(`r0 & 0x8`，更新 Z 标志位) | `if (a & (1<<3))`  |
-| `teq`<br />(Test Equivalence) | 本质是 `eor`。<br />测试两个数是否相等（不影响进位标志）。 | `teq r0, r1`                                                        | 常用于汇编手写检查 |
+int main(void)
+{
+	show_cmp(5, 5);
+	show_cmp(7, 5);
+	show_cmp(5, 7);
+	show_cmp(0xffffffff, 1);
+	show_cmp(0x80000000, 1);
+	return 0;
+}
+```
 
-#### 3.1.5 桶形移位器（Barrel Shifter）
+```text
+$ acc flags.c -o flags
+$ qemu-arm -cpu cortex-a7 ./flags
+cmp        0x5,        0x5 -> N=0 Z=1 C=1 V=0
+cmp        0x7,        0x5 -> N=0 Z=0 C=1 V=0
+cmp        0x5,        0x7 -> N=1 Z=0 C=0 V=0
+cmp 0xffffffff,        0x1 -> N=1 Z=0 C=1 V=0
+cmp 0x80000000,        0x1 -> N=0 Z=0 C=1 V=1
+```
 
-在 ARM 中，移位操作不是独立指令，而是数据进入 ALU 之前的**预处理**。它是免费的。指令 `add r0, r1, r2, lsl #2` 的物理含义是：
+第四行比较 `0xffffffff` 和 1。按无符号数看，前者大得多，C 是 1；按有符号数看，前者是 -1，小于 1，所以 N 是 1。`cmp` 不知道你要哪一种，它把两种答案都记下来，由后面的条件后缀来选：
+
+|后缀|含义|条件|
+|:---|:---|:---|
+|`eq` / `ne`|相等 / 不相等|Z = 1 / Z = 0|
+|`gt` / `le`|有符号大于 / 小于等于|Z = 0 且 N = V / 其余情况|
+|`ge` / `lt`|有符号大于等于 / 小于|N = V / N ≠ V|
+|`hi` / `ls`|无符号大于 / 小于等于|C = 1 且 Z = 0 / 其余情况|
+|`hs` / `lo`|无符号大于等于 / 小于（也写作 `cs` / `cc`）|C = 1 / C = 0|
+|`mi` / `pl`|负 / 非负|N = 1 / N = 0|
 
-$$
-\text{R0} = \text{R1} + (\text{R2} \ll 2)
-$$
+第五行说明为什么 `lt` 要看 N 和 V 两个标志：`0x80000000` 是最小的负数，减 1 之后溢出成了正数，N 是 0，全靠 V 是 1 才能判断出它小于 1。
 
-这在单周期内完成，这就是为什么 ARM 处理数组索引（地址 = 基址 + 索引 $\times$ 4）特别快。
+反汇编里看到 `bhi` 或 `blo`，就知道 C 代码比较的是无符号数或指针；看到 `bgt` 或 `blt`，比较的是有符号数。
 
-|                 模式                  | 物理动作                                                              | C 标志位更新     |        数学含义        | C 语言映射         | 典型应用场景                   |
-| :-----------------------------------: | --------------------------------------------------------------------- | ---------------- | :--------------------: | ------------------ | ------------------------------ |
-|    `lsl`<br />(Logical Shift Left)    | **左移**。<br />低位补 0，高位移出                                    | 最后移出的位     |      $\times 2^n$      | `x << n`           | 乘法优化、位字段对齐、生成掩码 |
-|   `lsr`<br />(Logical Shift Right)    | **右移**。<br />高位补 0，低位移出                                    | 最后移出的位     | $/2^n$<br />（无符号） | `(unsigned)x >> n` | 无符号数除法、读取特定位段     |
-|  `asr`<br />(Arithmetic Shift Right)  | **算术右移**。<br />高位补**符号位**，低位移出                        | 最后移出的位     | $/2^n$<br />（有符号） | `(signed)x >> n`   | 有符号数除法                   |
-|       `ror`<br />(Rotate Right)       | **循环右移**。<br />低位移出后，**填补到高位**                        | 最后移出的位     |           -            | `(x >> n)          | (x << (32-n))`                 | 加密算法、哈希函数、位图操作 |
-| `rrx`<br />(Rotate Right with Extend) | **带扩展循环右移**。<br />33 位循环<br />（32 位寄存器 + 1 位 Carry） | 寄存器移出的 LSB |           -            | 无                 | 大数运算、多精度算术           |
+普通的算术指令不改标志位，除非加上 `s` 后缀，例如 `adds`。所以 `cmp` 的结果可以隔几条指令再用。
 
-### 3.2 内存访问指令（Memory Access）
+## 运算：第二个操作数可以顺路移位
+
+`ops.c` 里有四个函数，每个只有一两条指令要看：
+
+```c
+int load(const int *a, int i)
+{
+	return a[i];
+}
+
+long long add64(long long a, long long b)
+{
+	return a + b;
+}
 
-这是 CPU 与外部世界（DDR 内存、GPIO 控制器等）交互的唯一桥梁。
+int div2(int x)
+{
+	return x / 2;
+}
 
-#### 3.2.1 单寄存器
+int shr1(int x)
+{
+	return x >> 1;
+}
+```
+
+```text nocollapse
+$ acc -c ops.c
+$ dis ops.o
+
+ops.o:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00000000 <load>:
+   0:	e7900101 	ldr	r0, [r0, r1, lsl #2]
+   4:	e12fff1e 	bx	lr
+
+00000008 <add64>:
+   8:	e0900002 	adds	r0, r0, r2
+   c:	e0a11003 	adc	r1, r1, r3
+  10:	e12fff1e 	bx	lr
+
+00000014 <div2>:
+  14:	e0800fa0 	add	r0, r0, r0, lsr #31
+  18:	e1a000c0 	asr	r0, r0, #1
+  1c:	e12fff1e 	bx	lr
+
+00000020 <shr1>:
+  20:	e1a000c0 	asr	r0, r0, #1
+  24:	e12fff1e 	bx	lr
+```
+
+`load` 把下标乘以 4、加上基址、读内存三件事写进了一条 `ldr`。ARM 的第二操作数在参与运算之前可以先移位，`lsl #2` 就是左移 2 位。
+
+`add64` 把 64 位加法拆成两半。`adds` 加低 32 位，进位留在 C 里；`adc` 加高 32 位，再加上 C。64 位减法同理，用 `subs` 和 `sbc`。
+
+`div2` 比 `shr1` 多一条 `add r0, r0, r0, lsr #31`，它给负数先加 1。为什么要加，运行一下就清楚。`ops_main.c`：
+
+```c
+#include <stdio.h>
+
+int div2(int x);
+int shr1(int x);
+
+int main(void)
+{
+	unsigned int q;
+
+	printf("-7 / 2 = %d\n", div2(-7));
+	printf("-7 >> 1 = %d\n", shr1(-7));
+	asm volatile("udiv	%0, %1, %2" : "=r"(q) : "r"(7), "r"(0));
+	printf("udiv 7, 0 = %u\n", q);
+	return 0;
+}
+```
+
+```text
+$ acc ops_main.c ops.o -o ops
+$ qemu-arm -cpu cortex-a7 ./ops
+-7 / 2 = -3
+-7 >> 1 = -4
+udiv 7, 0 = 0
+```
+
+算术右移 `asr` 向负无穷取整，C 的除法向零取整，奇数的负数会差 1。
+
+最后一行是另一个坑：除以 0 不会触发异常，结果就是 0。手册对 ARMv7-A 的 `udiv` 和 `sdiv` 就是这样规定的。在 C 里整数除以 0 是未定义行为，不要依赖这个 0。
+
+其余的运算指令按名字就能猜到，下表供查：
+
+|指令|结果|备注|
+|:---|:---|:---|
+|`add` / `sub`|`Rn + Op2` / `Rn - Op2`||
+|`rsb`|`Op2 - Rn`|`rsb r0, r1, #0` 就是取负|
+|`adc` / `sbc`|`Rn + Op2 + C` / `Rn - Op2 - !C`|多字长加减|
+|`mul` / `mla`|`Rn * Rm` / `Rn * Rm + Ra`|只留低 32 位|
+|`udiv` / `sdiv`|无符号 / 有符号除法||
+|`and` / `orr` / `eor`|按位与 / 或 / 异或|取出、置位、翻转某几位|
+|`bic`|`Rn & ~Op2`|清除某几位|
+|`mov` / `mvn`|`Op2` / `~Op2`|`mvn r0, #0` 得到全 1|
+|`cmp` / `cmn`|只按 `Rn - Op2` / `Rn + Op2` 改标志位||
+|`tst` / `teq`|只按 `Rn & Op2` / `Rn ^ Op2` 改标志位|`tst r0, #8` 之后的 `ne` 表示第 3 位是 1|
+|`lsl` / `lsr` / `asr`|左移 / 逻辑右移 / 算术右移|`lsr` 高位补 0，`asr` 补符号位|
+|`ror` / `rrx`|循环右移 / 带上 C 循环右移 1 位||
+
+## 访存：写在方括号外的偏移最后才加
+
+访存指令要回答三个问题：读写几个字节，地址怎么算，基址寄存器变不变。`mem.c` 把它们各试了一遍：
+
+```c
+#include <stdio.h>
+
+int load_char(const char *p)
+{
+	return *p;
+}
 
-|                 指令                 | 解释                              | 汇编举例         | C 语言映射                  |
-| :----------------------------------: | --------------------------------- | ---------------- | --------------------------- |
-|      `ldr`<br />(Load Register)      | 从内存读 4 字节到寄存器。         | `ldr r0, [r1]`   | `r0 = *r1;`                 |
-|     `str`<br />(Store Register)      | 把寄存器的值写入内存 4 字节。     | `str r0, [r1]`   | `*r1 = r0;`                 |
-|   `ldrb` (8 bit)<br />(Load Byte)    | 读 1 字节，高 24 位**补零**。     | `ldrb r0, [r1]`  | `r0 = (unsigned char)*r1;`  |
-| `ldrh` (16 bit)<br />(Load Halfword) | 读 2 字节，高 16 位**补零**。     | `ldrh r0, [r1]`  | `r0 = (unsigned short)*r1;` |
-|   `ldrsb`<br />(Load Signed Byte)    | 读 1 字节，高 24 位**补符号位**。 | `ldrsb r0, [r1]` | `r0 = (char)*r1;`           |
-| `ldrsh`<br />(Load Signed Halfword)  | 读 2 字节，高 16 位**补符号位**。 | `ldrsh r0, [r1]` | `r0 = (short)*r1;`          |
+int load_schar(const signed char *p)
+{
+	return *p;
+}
 
-#### 3.2.2 寻址模式
+int main(void)
+{
+	static const char byte = 0xff;
+	int a[] = { 10, 20, 30 };
+	int b[4] = { 0 };
+	int *p;
+	int v;
 
-|           寻址模式           | 汇编举例            | C 语言映射        | 状态                                 |
-| :--------------------------: | ------------------- | ----------------- | ------------------------------------ |
-|  立即数偏移<br />（Offset）  | `ldr r0, [r1, #4]`  | `r0 = *(r1 + 1);` | `r1` 保持不变                        |
-| 前索引<br />（Pre-indexed）  | `ldr r0, [r1, #4]!` | `r0 = *(++ptr);`  | `r1` 在访问内存**前**更新为 `r1 + 4` |
-| 后索引<br />（Post-indexed） | `ldr r0, [r1], #4`  | `r0 = *(ptr++);`  | 访问内存**后**，`r1` 更新为 `r1 + 4` |
+	printf("char 0xff:        %d\n", load_char(&byte));
+	printf("signed char 0xff: %d\n",
+	       load_schar((const signed char *)&byte));
 
-#### 3.2.3 多寄存器
+	p = a;
+	asm volatile("ldr	%0, [%1, #4]" : "=r"(v), "+r"(p) : : "memory");
+	printf("ldr v, [p, #4]:   v = %d, p = a + %td\n", v, p - a);
+	p = a;
+	asm volatile("ldr	%0, [%1, #4]!" : "=r"(v), "+r"(p) : : "memory");
+	printf("ldr v, [p, #4]!:  v = %d, p = a + %td\n", v, p - a);
+	p = a;
+	asm volatile("ldr	%0, [%1], #4" : "=r"(v), "+r"(p) : : "memory");
+	printf("ldr v, [p], #4:   v = %d, p = a + %td\n", v, p - a);
 
-> [!NOTE]
-> 这是 ARM 实现**栈**（Stack）和**上下文切换**（Context Switch）的基石。
+	p = b + 4;
+	asm volatile("ldm	%1, {r4-r6}\n\t"
+		     "stmdb	%0!, {r4-r6}"
+		     : "+r"(p)
+		     : "r"(a)
+		     : "r4", "r5", "r6", "memory");
+	printf("stmdb p!:         b = { %d, %d, %d, %d }, p = b + %td\n", b[0],
+	       b[1], b[2], b[3], p - b);
+	return 0;
+}
+```
 
-| 指令                        | 解释                            | 汇编举例              | 场景           |
-| --------------------------- | ------------------------------- | --------------------- | -------------- |
-| `ldm`<br />(Load Multiple)  | 内存 $\rightarrow$ 多个寄存器。 | `ldm r0, {r4-r6, pc}` | 恢复现场并返回 |
-| `stm`<br />(Store Multiple) | 多个寄存器 $\rightarrow$ 内存。 | `stm r0, {r4-r6, lr}` | 保存现场       |
+```text
+$ acc mem.c -o mem
+$ qemu-arm -cpu cortex-a7 ./mem
+char 0xff:        255
+signed char 0xff: -1
+ldr v, [p, #4]:   v = 20, p = a + 0
+ldr v, [p, #4]!:  v = 20, p = a + 1
+ldr v, [p], #4:   v = 10, p = a + 1
+stmdb p!:         b = { 0, 10, 20, 30 }, p = b + 1
+```
 
-说明：
+### char 是无符号的
 
-- `ldm r0, {r4-r6, pc}`：从以 `r0` 为基址的内存地址开始，依次加载数据到寄存器 `r4`、`r5`、`r6` 和 `pc`。
-- `stm r0, {r4-r6, lr}`：从寄存器 `r4`、`r5`、`r6` 和 `lr` 中，依次将数据存储到以 `r0` 为基址的内存地址。
+第一行打印 255，同样的代码在 x86 上得到 -1。看反汇编：
 
-##### 后缀模式
+```text nocollapse
+$ acc -c mem.c
+$ dis mem.o --disassemble=load_char
+
+mem.o:     file format elf32-littlearm
+
 
-虽然有 `ia`、`ib`、`da` 和 `db` 四种，但 ARM 官方推荐在操作栈时使用别名，方便记忆：
+Disassembly of section .text:
 
-- `stmfd` (Full Descending) = `stmdb` (Decrement Before)：入栈（压栈）。
-- `ldmfd` (Full Descending) = `ldmia` (Increment After)：出栈。
-- `push {reglist}` 等价于 `stmdb sp!, {reglist}`。
-- `pop {reglist}` 等价于 `ldmia sp!, {reglist}`。
+00000000 <load_char>:
+   0:	e5d00000 	ldrb	r0, [r0]
+   4:	e12fff1e 	bx	lr
 
-### 3.3 分支与控制流（Branch & Control）
+Disassembly of section .text.startup:
+$ dis mem.o --disassemble=load_schar
+
+mem.o:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00000008 <load_schar>:
+   8:	e1d000d0 	ldrsb	r0, [r0]
+   c:	e12fff1e 	bx	lr
 
-打破顺序执行，实现 `if`、`for`、`function call`。
+Disassembly of section .text.startup:
+```
 
-|               指令                | 解释                                                                | 汇编举例  | C 语言映射            |
-| :-------------------------------: | ------------------------------------------------------------------- | --------- | --------------------- |
-|         `b`<br />(Branch)         | 相对跳转（范围 $\pm 32\text{MB}$）                                  | `b label` | `goto label;`         |
-|   `bl`<br />(Branch with Link)    | 带连接跳转。<br />**保存下一条指令地址到 `lr`**。                   | `bl func` | `func();`             |
-|    `bx`<br />(Branch Exchange)    | 跳转并根据目标地址最低位切换状态<br />（ARM $\rightarrow$ Thumb）。 | `bx lr`   | `return;`（函数返回） |
-| `blx`<br />(Branch Link Exchange) | `bl` + `bx` 的结合。<br />调用不同指令集的函数。                    | `blx r0`  | 函数指针调用          |
+`ldrb` 读 1 字节，高位补 0；`ldrsb` 读 1 字节，高位补符号位。C 标准让平台决定 `char` 有没有符号，ARM 的调用标准 AAPCS32 选了无符号。所以把 `char` 当成小整数存负数的代码，从 x86 搬到这里就会出错。
 
-> [!NOTE]
-> 还可以直接修改 PC 寄存器实现跳转，例如 `mov pc, lr`，这是函数返回的底层实现。
+其他宽度也是这套命名：`h` 是 2 字节，`d` 是 8 字节，不写就是 4 字节。`b` 和 `h` 前面加 `s` 表示读入时补符号位。写内存没有补位的问题，只有 `strb`、`strh`、`str` 和 `strd`。
+
+### 三种寻址方式
 
-### 3.4 系统与状态指令（System & Status）
+|写法|访问的地址|之后的 `r1`|相当于|
+|:---|:---|:---|:---|
+|`ldr r0, [r1, #4]`|`r1 + 4`|不变|`p[1]`|
+|`ldr r0, [r1, #4]!`|`r1 + 4`|`r1 + 4`|`*++p`|
+|`ldr r0, [r1], #4`|`r1`|`r1 + 4`|`*p++`|
 
-这部分在使用上层语言实现业务逻辑时几乎看不到，但是对于操作系统而言至关重要。
+方括号里是这次访问的地址，感叹号表示把它写回基址寄存器。偏移写在方括号外，就先访问，再加。开头那个循环用的是第三种。
 
-#### 3.4.1 状态寄存器访问
+### push 和 pop 是一次搬多个寄存器
+
+`ldm` 和 `stm` 用一条指令读写一组寄存器，编号最小的寄存器总是在最低的地址。后缀说明地址怎么走：`ia` 是用完再加，`db` 是先减再用。
+
+程序输出的最后一行，`stmdb p!, {r4-r6}` 从 `b + 4` 往下写了三个数，`p` 停在最后写的位置。把 `p` 换成 `sp`，这就是压栈：
+
+- `push {r4, lr}` 等于 `stmdb sp!, {r4, lr}`
+- `pop {r4, pc}` 等于 `ldmia sp!, {r4, pc}`
+
+老代码里还有 `stmfd` 和 `ldmfd`，它们分别是 `stmdb` 和 `ldmia` 的别名。
+
+## 函数调用：r4 到 r11 要原样还回去
+
+调用者和被调用者共用一套寄存器，所以要约定谁可以改哪些。这个约定就是 AAPCS32，不同编译器生成的代码靠它才能互相调用。`call.c`：
+
+```c
+int g(int x);
+
+int f(int a, int b)
+{
+	return g(a) + b;
+}
 
-|                  指令                  | 解释                          | 汇编举例         | 场景             |
-| :------------------------------------: | ----------------------------- | ---------------- | ---------------- |
-| `mrs`<br />(Move Register from Status) | 读取 CPSR/SPSR 到通用寄存器。 | `mrs r0, cpsr`   | 读取当前中断状态 |
-| `msr`<br />(Move Status from Register) | 将通用寄存器写会 CPSR/SPSR。  | `msr cpsr_c, r0` | 开/关中断        |
+int twice(int a, int b)
+{
+	return g(a) + g(b);
+}
+```
 
-#### 3.4.2 异常与中断生成
+```text nocollapse
+$ acc -c call.c
+$ dis -r call.o
 
-|             指令             | 解释                                                                                          | 场景                            |
-| :--------------------------: | --------------------------------------------------------------------------------------------- | ------------------------------- |
-| `svc`<br />(Supervisor Call) | **软中断**。<br />CPU 进入 SVC 模式。<br />Linux 中用于从用户态（User）陷入内核态（Kernel）。 | 系统调用（`open`，`read` 等）。 |
-|   `bkpt`<br />(Breakpoint)   | 断点指令。<br />执行到此时 CPU 暂停并通知调试器。                                             | JTAG/GDB 调试。                 |
+call.o:     file format elf32-littlearm
 
-#### 3.4.3 协处理器指令
 
-I.MX6ULL 中，CP15 协处理器控制着 MMU、Cache 和中断向量表基地址。
+Disassembly of section .text:
 
-|                      指令                      | 解释                                   | 助记法                         |
-| :--------------------------------------------: | -------------------------------------- | ------------------------------ |
-| `mcr`<br />(Move to Coprocessor from Register) | CPU $\rightarrow$ CP15<br />（写配置） | R（Register）在最后，表示源    |
-| `mrc`<br />(Move to Register from Coprocessor) | CP15 $\rightarrow$ CPU<br />（读状态） | C（Coprocessor）在最后，表示源 |
+00000000 <f>:
+   0:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+   4:	e24dd00c 	sub	sp, sp, #12
+   8:	e58d1004 	str	r1, [sp, #4]
+   c:	ebfffffe 	bl	0 <g>
+			c: R_ARM_CALL	g
+  10:	e59d1004 	ldr	r1, [sp, #4]
+  14:	e0800001 	add	r0, r0, r1
+  18:	e28dd00c 	add	sp, sp, #12
+  1c:	e49df004 	pop	{pc}		@ (ldr pc, [sp], #4)
 
-例如：`mcr p15, 0, r0, c1, c0, 0`（开启 MMU）。
+00000020 <twice>:
+  20:	e92d4010 	push	{r4, lr}
+  24:	e24dd008 	sub	sp, sp, #8
+  28:	e58d1004 	str	r1, [sp, #4]
+  2c:	ebfffffe 	bl	0 <g>
+			2c: R_ARM_CALL	g
+  30:	e1a04000 	mov	r4, r0
+  34:	e59d0004 	ldr	r0, [sp, #4]
+  38:	ebfffffe 	bl	0 <g>
+			38: R_ARM_CALL	g
+  3c:	e0840000 	add	r0, r4, r0
+  40:	e28dd008 	add	sp, sp, #8
+  44:	e8bd8010 	pop	{r4, pc}
+```
 
-> [!NOTE]
-> **协处理器**（Coprocessor）时依附于 CPU 主核的独立电路单元。ARM 主核（ALU）只管算逻辑和搬砖，像 MMU（内存映射管理）、Cache 配置这些脏活累活，都丢给 CP15 协处理器；浮点运算丢给 CP10/CP11。
-
-#### 3.4.4 内存屏障（Memory Barriers）
-
-|                       指令                       | 解释                                                                | 场景                       |
-| :----------------------------------------------: | ------------------------------------------------------------------- | -------------------------- |
-|         `dmb`<br />(Data Memory Barrier)         | 确保指令前的内存访问在指令后的内存访问之前完成。                    | 操作 DMA 描述符时          |
-|    `dsb`<br />(Data Synchronization Barrier)     | 比 DMB 更强。<br />确保前面的访存全部完成，CPU 才会执行下一条指令。 | 修改页表后                 |
-| `isb`<br />(Instruction Synchronization Barrier) | 冲刷流水线。确保重新取指。                                          | 修改了代码段或中断向量表后 |
-
-### 3.5 同步与原子操作（Synchronization）
-
-对于多任务操作系统，需要处理竞态条件。
-
-|                  指令                   | 解释                                                      | C 语言映射                      |
-| :-------------------------------------: | --------------------------------------------------------- | ------------------------------- |
-| `ldrex`<br />(Load Register Exclusive)  | 读取并设置独占监视器                                      | `atomic_load` (C11)             |
-| `strex`<br />(Store Register Exclusive) | 如果监视状态未被破坏，则写入。<br />返回 0 成功，1 失败。 | `atomic_compare_exchange` (C11) |
-|     `clrex`<br />(Clear Exclusive)      | 清除监视器状态。                                          | 上下文切换时清理残余状态        |
-
-> [!NOTE]
-> ARM 没有 x86 的 `lock` 总线锁，它使用 "**独占监视器**" 硬件。
->
-> - `ldrex` 读取数据的同时标记该地址为 "被我监视"。
-> - `strex` 尝试写入。如果期间没有其他核心 / DMA 修改过该地址，写入成功；否则写入失败。
->
-> 这会实现 `mutex`（互斥锁）和 `semaphore`（信号量）的基石。
-
-> [!NOTE]
-> 互斥锁（Mutex）& 信号量（Semaphore）：
->
-> - 互斥锁（厕所钥匙）：只有一个资源（厕所）。你拿了钥匙进去锁门，别惹只能在门口排队（阻塞），直到你出来还钥匙。用户保护**临界区**。
-> - 信号量（餐厅叫号）：有 $N$ 个资源（空桌子）。来一个人 $N-1$，走一个人 $N+1$。当 $N=0$ 时，新来的人必须等到。
->
-> 这两个都是软件概念，但底层必须由**原子指令**支持。
+`g` 在别的文件里，链接之前 `bl` 的目标还是空的，`R_ARM_CALL` 是留给链接器的记录。
+
+`f` 在调用 `g` 之后还要用 `b`，而 `b` 在 `r1` 里，`g` 有权改掉它，所以 `f` 先把它存到栈上。`twice` 要保住第一次调用的返回值，它选了 `r4`，因为 `g` 保证不改 `r4`。代价是 `twice` 自己也得遵守这个保证，于是开头 `push {r4, lr}`，结尾 `pop {r4, pc}`。最后这条同时做了三件事：恢复 `r4`，释放栈，把当初的 `lr` 装进 `pc` 完成返回。
+
+|寄存器|用途|调用之后|
+|:---|:---|:---|
+|`r0`-`r3`|前四个参数，返回值在 `r0`（64 位时是 `r0` 和 `r1`）|可能变了|
+|`r4`-`r11`|局部变量|不变|
+|`r12`（`ip`）|临时寄存器，链接器插入的代码也可以用|可能变了|
+|`r13`（`sp`）|栈顶|不变|
+|`r14`（`lr`）|`bl` 把返回地址写在这里|变了|
+|`r15`（`pc`）|见上文||
+
+`r9` 由平台规定，Linux 上按普通的局部变量处理。放不下的参数走栈。
+
+`f` 只存了 `lr` 和 `b` 共 8 字节，却一共用掉了 16 字节。标准只要求函数调用处的 `sp` 是 8 的倍数，多出来的 8 字节是 GCC 自己留的，我没有查出原因。
+
+## 跳转就是改 PC
+
+|指令|执行之后|对应的 C 代码|
+|:---|:---|:---|
+|`b label`|`pc = label`|`goto`、循环|
+|`bl func`|`lr` = 下一条指令的地址，`pc = func`|`func()`|
+|`bx lr`|`pc = lr`|`return`|
+|`blx r3`|`lr` = 下一条指令的地址，`pc = r3`|通过函数指针调用|
+|`pop {..., pc}`、`ldr pc, [...]`|`pc` = 内存里的值|返回、跳转表|
+
+`bx` 和 `blx` 还会看目标地址的最低位：1 表示目标是 Thumb 代码，0 表示 ARM 代码。ARMv7-A 里 `pop` 和 `ldr` 写 PC 时也遵守这条规则。
+
+`b` 和 `bl` 把距离编码在指令的低 24 位里，单位是 4 字节，所以只能跳到前后 32 MB 以内。目标更远怎么办？我把一个函数放到 64 MB 之外。`far.s`：
+
+```asm
+	.syntax unified
+	.arm
+	.global	_start
+	.type	_start, %function
+_start:
+	bl	far_func
+	b	.
+
+	.section .far, "ax", %progbits
+	.type	far_func, %function
+far_func:
+	bx	lr
+```
+
+```text
+$ acc -c far.s
+$ armv7l-unknown-linux-gnueabihf-ld -Ttext=0x10000 \
+    --section-start=.far=0x4000000 far.o -o far
+$ dis far
+
+far:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00010000 <_start>:
+   10000:	eb000000 	bl	10008 <__far_func_veneer>
+   10004:	eafffffe 	b	10004 <_start+0x4>
+
+00010008 <__far_func_veneer>:
+   10008:	e51ff004 	ldr	pc, [pc, #-4]	@ 1000c <__far_func_veneer+0x4>
+   1000c:	04000000 	.word	0x04000000
+
+Disassembly of section .far:
+
+04000000 <far_func>:
+ 4000000:	e12fff1e 	bx	lr
+```
+
+链接没有报错。链接器在附近插了一小段叫 `__far_func_veneer` 的代码，让 `bl` 先跳到它，它再把紧跟在后面的完整地址读进 `pc`。
+
+我本来以为这段代码会借 `r12` 中转，结果它没有用到任何通用寄存器。不过 AAPCS32 允许它改 `r12`，所以手写汇编时，不要指望 `r12` 里的值能活过一条 `bl`。
+
+## svc：硬件换了栈，但没有替你保存 r0
+
+前面的程序都运行在 User 模式。应用程序请内核办事时执行 `svc`，处理器切到 Supervisor（SVC）模式，跳到内核设好的入口。要看清这一步，得自己当一回内核。
+
+下面这个程序不依赖操作系统，直接在模拟的 i.MX6UL 板子上启动。`start.S` 设好异常向量表和两个栈，切到 User 模式，再提供 `svc` 的入口：
+
+```asm
+	.syntax unified
+	.global	_start
+_start:
+	ldr	r0, =vectors
+	mcr	p15, 0, r0, c12, c0, 0	@ 向量表地址写入 VBAR
+	ldr	sp, =0x80200000		@ SVC 模式的 sp
+	cps	#0x10			@ 切到 User 模式
+	ldr	sp, =0x80300000		@ User 模式的 sp
+	bl	user_main
+	b	.
+
+	.balign	32
+vectors:
+	b	.			@ 复位
+	b	.			@ 未定义指令
+	b	svc_entry		@ svc
+	b	.			@ 取指异常
+	b	.			@ 数据异常
+	b	.			@ Hyp 陷入
+	b	.			@ IRQ
+	b	.			@ FIQ
+
+svc_entry:
+	push	{r0-r3, r12, lr}
+	mrs	r0, cpsr
+	mrs	r1, spsr
+	mov	r2, lr
+	mov	r3, sp
+	bl	svc_handler
+	ldm	sp!, {r0-r3, r12, pc}^	@ pc = lr，cpsr = spsr
+```
+
+`mode.c` 通过 UART1 打印寄存器。串口的寄存器就在内存地址空间里，用普通的 `str` 写进去即可：
+
+```c
+/* i.MX6UL 和 i.MX6ULL 的 UART1、WDOG1 寄存器 */
+#define UART1_UTXD (*(volatile unsigned int *)0x02020040)
+#define UART1_UCR1 (*(volatile unsigned int *)0x02020080)
+#define UART1_UCR2 (*(volatile unsigned int *)0x02020084)
+#define WDOG1_WCR (*(volatile unsigned short *)0x020bc000)
+
+static void put_str(const char *s)
+{
+	while (*s)
+		UART1_UTXD = *s++;
+}
+
+static void put_reg(const char *name, unsigned int v)
+{
+	put_str(name);
+	for (int shift = 28; shift >= 0; shift -= 4)
+		UART1_UTXD = "0123456789abcdef"[v >> shift & 0xf];
+	put_str("\n");
+}
+
+static void put_state(const char *title)
+{
+	unsigned int cpsr;
+	unsigned int sp;
+
+	asm volatile("mrs	%0, cpsr" : "=r"(cpsr));
+	asm volatile("mov	%0, sp" : "=r"(sp));
+	put_str(title);
+	put_reg("  cpsr = ", cpsr);
+	put_reg("  sp   = ", sp);
+}
+
+void svc_handler(unsigned int cpsr, unsigned int spsr, unsigned int lr,
+		 unsigned int sp)
+{
+	unsigned int midr;
+
+	asm volatile("mrc	p15, 0, %0, c0, c0, 0" : "=r"(midr));
+	put_str("in svc_handler\n");
+	put_reg("  cpsr = ", cpsr);
+	put_reg("  sp   = ", sp);
+	put_reg("  spsr = ", spsr);
+	put_reg("  lr   = ", lr);
+	put_reg("  midr = ", midr);
+}
+
+void user_main(void)
+{
+	unsigned int next;
+
+	UART1_UCR1 = 1; /* 使能 UART */
+	UART1_UCR2 = 1 << 2 | 1; /* 使能发送，不复位 */
+	put_state("before svc\n");
+	asm volatile("adr	%0, 1f\n\t"
+		     "svc	#0\n"
+		     "1:"
+		     : "=r"(next)
+		     :
+		     : "memory");
+	put_state("after svc\n");
+	put_reg("  next = ", next);
+	WDOG1_WCR = 0; /* 软件复位，QEMU 因 -no-reboot 退出 */
+}
+```
+
+```text nocollapse
+$ acc -ffreestanding -nostdlib -static \
+    -Wl,-Ttext=0x80010000,-z,noexecstack start.S mode.c -o mode.elf
+$ qemu-system-arm -M mcimx6ul-evk -nographic -no-reboot -kernel mode.elf
+before svc
+  cpsr = 400001d0
+  sp   = 802ffff8
+in svc_handler
+  cpsr = 600001d3
+  sp   = 801fffe8
+  spsr = 600001d0
+  lr   = 800103b8
+  midr = 410fc075
+after svc
+  cpsr = 600001d0
+  sp   = 802ffff8
+  next = 800103b8
+```
+
+逐项对照：
+
+- `cpsr` 的低 5 位是当前模式，`10000` 是 User，`10011` 是 SVC。
+- `sp` 换成了另一个寄存器。SVC 模式有自己的 `sp`，我在 `_start` 里把它设成 `0x80200000`，减去入口处压的 6 个寄存器，就是打印出的值。
+- `spsr` 是 `svc` 之前的 `cpsr`，`lr` 等于 `next`，也就是 `svc` 下一条指令的地址。SVC 模式的 `lr` 也是独立的，User 模式的 `lr` 没有被覆盖。
+
+两次 User 模式的 `cpsr` 最高位不同，那是打印函数里的比较指令改了标志位。
+
+硬件只做了这些：保存返回地址和 `cpsr`，切换模式，屏蔽 IRQ，跳到向量表。`r0` 到 `r12` 在两种模式下是同一组，硬件没有保存它们。所以 `svc_entry` 要自己压 `r0`-`r3`、`r12` 和 `lr`，因为接下来的 C 函数有权改它们。最后的 `ldm sp!, {..., pc}^` 带一个 `^`，表示写 `pc` 的同时把 `spsr` 还给 `cpsr`，一条指令同时回到原来的位置和原来的模式。
+
+> [!WARNING] 别和 Cortex-M 混淆
+> Cortex-M（例如 STM32）进入中断时，硬件会自动把 `r0`-`r3`、`r12` 等寄存器压栈，中断函数可以写成普通的 C 函数。Cortex-A7 没有这个机制。
+
+中断（IRQ）走的也是这条路，只有两点不同：它有自己的 IRQ 模式和对应的 `sp`、`lr`、`spsr`；`lr` 里的地址比该返回的地址多 4，入口处要先减掉。FIQ 模式还多备了一份 `r8`-`r12`，可以少压几个寄存器。
+
+这个程序里还有三条只在系统代码中出现的指令：
+
+- `mrs` 和 `msr`：在 `cpsr`、`spsr` 和普通寄存器之间搬数据。
+- `cps`：切换模式。它的变体 `cpsid i` 和 `cpsie i` 用来关、开 IRQ。
+- `mrc` 和 `mcr`：读、写系统控制寄存器，MMU、Cache 和向量表地址都在那里设置。名字的最后一个字母是数据来源，`mcr` 从普通寄存器（r）写到协处理器（c）。
+
+`midr` 就是用 `mrc` 读的处理器型号，中间的 `c07` 表示 Cortex-A7。
+
+在 Linux 上，32 位 ARM 程序把系统调用号放在 `r7`，参数从 `r0` 开始放，然后执行 `svc #0`。
+
+## ldrex 和 strex：四个线程同时加一
+
+`counter++` 至少要三条指令：读、加、写。i.MX6ULL 只有一个核，但线程随时可能在三条指令中间被切走，另一个线程加的值就会被覆盖。我开 4 个线程，各加 100 万次，用两种写法对比。`counter.c`：
+
+```c
+#include <pthread.h>
+#include <stdio.h>
+
+#define THREADS 4
+#define ROUNDS 1000000
+
+static int plain;
+static int exclusive;
+
+static void add_plain(int *p)
+{
+	int v;
+
+	asm volatile("ldr	%0, [%1]\n\t"
+		     "add	%0, %0, #1\n\t"
+		     "str	%0, [%1]"
+		     : "=&r"(v)
+		     : "r"(p)
+		     : "memory");
+}
+
+static int add_exclusive(int *p)
+{
+	int retries = 0;
+	int v;
+	int failed;
+
+	asm volatile("1:	ldrex	%0, [%3]\n\t"
+		     "add	%0, %0, #1\n\t"
+		     "strex	%1, %0, [%3]\n\t"
+		     "cmp	%1, #0\n\t"
+		     "addne	%2, %2, #1\n\t"
+		     "bne	1b"
+		     : "=&r"(v), "=&r"(failed), "+r"(retries)
+		     : "r"(p)
+		     : "cc", "memory");
+	return retries;
+}
+
+static void *worker(void *arg)
+{
+	int *retries = arg;
+
+	for (int i = 0; i < ROUNDS; i++) {
+		add_plain(&plain);
+		*retries += add_exclusive(&exclusive);
+	}
+	return NULL;
+}
+
+int main(void)
+{
+	pthread_t threads[THREADS];
+	int retries[THREADS] = { 0 };
+	int total = 0;
+
+	for (int i = 0; i < THREADS; i++)
+		pthread_create(&threads[i], NULL, worker, &retries[i]);
+	for (int i = 0; i < THREADS; i++) {
+		pthread_join(threads[i], NULL);
+		total += retries[i];
+	}
+	printf("expected:    %d\n", THREADS * ROUNDS);
+	printf("ldr/str:     %d\n", plain);
+	printf("ldrex/strex: %d (strex failed %d times)\n", exclusive, total);
+	return 0;
+}
+```
+
+```text
+$ acc counter.c -o counter
+$ qemu-arm -cpu cortex-a7 ./counter
+expected:    4000000
+ldr/str:     3659442
+ldrex/strex: 4000000 (strex failed 6806730 times)
+```
+
+普通写法丢的次数每次都不同，我跑了十遍，在 19.4 万到 34.3 万次之间。`ldrex` 和 `strex` 十遍都没丢。
+
+`ldrex` 读内存，同时给这个地址做一个标记。`strex` 只在标记还在时才写入：别的核写过这个地址，或者标记被清掉了，它就不写。写成功时结果寄存器是 0，失败是 1，失败就从 `ldrex` 重来。好比改一份共享文档：提交时发现别人已经改过，就拉下最新版重做一遍。
+
+失败的次数是 QEMU 模拟出来的，和真芯片没有关系。
+
+写这种循环要注意两点：
+
+- `ldrex` 和 `strex` 之间不要再放别的读写。Cortex-A7 的手册说，被标记的那一行如果被挤出缓存，标记就会清除。
+- 切换线程时，内核要用 `clrex` 清掉标记，免得新线程的 `strex` 用上旧线程的标记。
+
+平时用不着手写。C11 的原子操作会生成同样的循环，互斥锁也建立在它上面。`atomic.c`：
+
+```c
+#include <stdatomic.h>
+
+int inc_relaxed(atomic_int *p)
+{
+	return atomic_fetch_add_explicit(p, 1, memory_order_relaxed);
+}
+
+void publish(int *data, atomic_int *ready)
+{
+	*data = 42;
+	atomic_store_explicit(ready, 1, memory_order_release);
+}
+```
+
+```text nocollapse
+$ acc -c atomic.c
+$ dis atomic.o
+
+atomic.o:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00000000 <inc_relaxed>:
+   0:	e1a03000 	mov	r3, r0
+   4:	e1930f9f 	ldrex	r0, [r3]
+   8:	e2802001 	add	r2, r0, #1
+   c:	e1831f92 	strex	r1, r2, [r3]
+  10:	e3510000 	cmp	r1, #0
+  14:	012fff1e 	bxeq	lr
+  18:	eafffff9 	b	4 <inc_relaxed+0x4>
+
+0000001c <publish>:
+  1c:	e3a0302a 	mov	r3, #42	@ 0x2a
+  20:	e5803000 	str	r3, [r0]
+  24:	e3a03001 	mov	r3, #1
+  28:	f57ff05b 	dmb	ish
+  2c:	e5813000 	str	r3, [r1]
+  30:	e12fff1e 	bx	lr
+```
+
+### dmb 管的是顺序
+
+`inc_relaxed` 就是刚才的循环。`publish` 解决的是另一个问题：先写数据，再写标志，另一个核看到标志时，数据必须已经到位。ARMv7-A 允许其他核以不同的顺序看到这两次写入，中间的 `dmb ish` 就是用来禁止这件事的。i.MX6ULL 是单核，线程之间不会遇到这个问题，但 DMA 控制器也会从内存里读数据，驱动程序照样需要屏障。
+
+三条屏障指令各管一件事：
+
+- `dmb`：保证其他观察者先看到它前面的读写，再看到后面的。它不管别的指令。
+- `dsb`：包含 `dmb` 的保证，而且等前面的读写真正完成，才执行后面的任何指令。修改页表之后要用它。
+- `isb`：清空流水线，后面的指令重新取。改了系统控制寄存器之后要用它。
+
+这一段我只能给出编译结果。我的主机是 x86，内存顺序比 ARM 严格，不适合用来复现少了 `dmb` 的错误，所以我没有试。
+
+## 换成 Thumb-2，同一个函数只要 32 字节
+
+很多发行版的 32 位 ARM 编译器默认生成 Thumb-2 代码，你手里的反汇编更可能是这样：
+
+```text nocollapse
+$ acc -mthumb -c sum.c -o sum_thumb.o
+$ dis sum_thumb.o
+
+sum_thumb.o:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00000000 <sum_positive>:
+   0:	2900      	cmp	r1, #0
+   2:	dd0b      	ble.n	1c <sum_positive+0x1c>
+   4:	4603      	mov	r3, r0
+   6:	2000      	movs	r0, #0
+   8:	eb03 0181 	add.w	r1, r3, r1, lsl #2
+   c:	f853 2b04 	ldr.w	r2, [r3], #4
+  10:	2a00      	cmp	r2, #0
+  12:	bfc8      	it	gt
+  14:	1880      	addgt	r0, r0, r2
+  16:	428b      	cmp	r3, r1
+  18:	d1f8      	bne.n	c <sum_positive+0xc>
+  1a:	4770      	bx	lr
+  1c:	2000      	movs	r0, #0
+  1e:	4770      	bx	lr
+$ armv7l-unknown-linux-gnueabihf-size sum.o sum_thumb.o
+   text	   data	    bss	    dec	    hex	filename
+     52	      0	      0	     52	     34	sum.o
+     32	      0	      0	     32	     20	sum_thumb.o
+```
+
+逻辑和开头一模一样，体积少了 38%。读的时候要改两个习惯：
+
+- 指令有 2 字节的，也有 4 字节的（带 `.w`）。2 字节放不下条件码，所以 `addgt` 前面多了一条 `it gt`，由它给后面的指令加上条件。
+- 读 `pc` 得到的是当前地址加 4。把 `pc.c` 用 Thumb 编译一遍就能看到：
+
+```text
+$ acc -mthumb pc.c -o pc_thumb
+$ qemu-arm -cpu cortex-a7 ./pc_thumb
+pc - address of the instruction = 4
+```
+
+有一个问题 QEMU 回答不了：`addgt` 省掉了一次跳转，但不管条件成不成立都要占一个位置，它真的比 `ble` 跳过去快吗？我猜答案取决于数组里正负数的排列有多难预测。下一步我想在真的 i.MX6ULL 上用性能计数器量一下。
+
+## 参考资料
+
+- [ARM Architecture Reference Manual, ARMv7-A and ARMv7-R edition（DDI 0406C.d）](https://developer.arm.com/documentation/ddi0406/cd)：条件码、立即数编码、读 PC、异常入口、屏障和除以 0 的规定。
+- [Cortex-A7 MPCore Technical Reference Manual（DDI 0464）](https://developer.arm.com/documentation/ddi0464/f)：硬件除法、`midr` 和独占监视器的实现。
+- [AAPCS32（2024Q3）](https://github.com/ARM-software/abi-aa/blob/2024Q3/aapcs32/aapcs32.rst)：寄存器分工、栈对齐、`char` 的符号和 `r12` 的用途。
+- [QEMU: mcimx6ul-evk](https://www.qemu.org/docs/master/system/arm/mcimx6ul-evk.html)：本文用到的开发板模拟了哪些外设。
+- [syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)：各架构的系统调用约定，本文用到 `arm/EABI` 一行。
