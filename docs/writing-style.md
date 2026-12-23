@@ -39,6 +39,13 @@ The skill defines the voice: first person, a real artifact, exact numbers, hones
 
 ## Rules for every post
 
+### Scope
+
+- A post answers one question, and every section serves it. Keep a section only if the reader needs it to write the code or to understand the result. Reduce a related but unnecessary topic to one sentence and a link.
+- The body has three to ten `##` sections, not counting fixed ones such as `环境`, `检查点`, `练习`, and `下一篇`. If it needs more, split the post first.
+- A point is clear when the reader can read the code and predict what it does. Explain it once, with one example.
+- Prose adds the reason and the mechanism. It does not restate what the code or the output already shows.
+
 ### Headings
 
 - `##` and `###` only, as plain unnumbered text.
@@ -46,7 +53,7 @@ The skill defines the voice: first person, a real artifact, exact numbers, hones
 
 ### Body sections
 
-Order inside a section: the problem, the smallest code or command that shows it, its output, the mechanism, then the limits or the trap. State a surprise where it happens.
+Default order inside a section: the problem, the smallest code or command that shows it, its output, the mechanism. Add a limit or a trap only when the reader is likely to hit it. State a surprise where it happens.
 
 ### Commands and output
 
@@ -54,9 +61,9 @@ A beginner compares their terminal with the page line by line. A missing line re
 
 - Show every command the reader has to run, in order, including `cd`, `mkdir`, and `git add`.
 - Follow every command with its full output, without a `head`, `tail`, or `grep` that is there only to shorten it.
-- A command that prints nothing gets a sentence: `这条命令没有输出，退出码是 0。`
+- A command that prints nothing needs no comment (`cd`, `mkdir`, `git add`). Say so only when the reader might take the silence for a failure: `这条命令没有输出，退出码是 0。`
 - A short command and its output share one `text` block that starts with `$ `. A multi-line script goes in a `bash` block for copying, followed by a `text` block with the output.
-- After the block, name the values that will differ on the reader's machine (paths, PIDs, hashes, times) and the lines that must match.
+- Name the values that differ on the reader's machine (paths, PIDs, hashes, times) the first time they appear, and again only where a difference could be mistaken for an error.
 - When a step commonly fails, show the real error and its fix next to that step.
 - Cut output only when it is both longer than about 200 lines and repetitive. Replace the cut with a line such as `...（省略 37 行，都是 ok）`, and keep the first and last lines.
 
@@ -64,7 +71,7 @@ The site collapses every code block of 15 lines or more to a preview, so length 
 
 ### Length
 
-- Explain the topic fully. Never drop a step, an output, or an explanation to meet a number.
+- Never drop a step, an output, or a needed explanation to meet a number. Cut topics instead, by the rules in [Scope](#scope).
 - Only prose counts, not code or output. 4,000 to 10,000 Chinese characters is the normal range for a tutorial; shorter is fine for a small question.
 - Above 10,000, check whether the post answers two independent questions. If it does, split it. Above 12,000, split unless every section belongs to one continuous build.
 
@@ -147,7 +154,7 @@ End with `## 参考资料` when the post relies on external documents. Link prim
 
 1. **Opening**, no heading, one to three short paragraphs: the concrete question, what I built, and the most interesting number or output.
 2. **`## 环境`**: versions, flags, hardware if it matters, how to get the code (Gist or repository), and the command that runs it.
-3. **Body**: three to ten `##` sections, simplest working version first.
+3. **Body**: simplest working version first.
 4. **Closing**: what I would try next, or what I still do not know. Not a recap. Give it a heading that says something.
 5. **`## 参考资料`**.
 
@@ -183,10 +190,10 @@ End with `## 参考资料` when the post relies on external documents. Link prim
 ### Every part
 
 1. **Opening**, no heading: what was missing after the previous part, and the output that shows it now works.
-2. **`> [!NOTE] 本篇检查点`**: at most four one-sentence bullets, in the order of the template.
+2. **`> [!NOTE] 本篇检查点`**: the three one-sentence bullets of the template.
 3. **`## 环境`**: only what differs from part 1. Omit the section when nothing differs.
 4. **Body**: grow the code from its smallest version. Name the file before each block. When the reader copies a file instead of typing it, say so and why.
-5. **`## 检查点`**: every command that proves the part works with its complete output, the comparison with the reference repository, then the commit and the version bump.
+5. **`## 检查点`**: the command that verifies the whole part with its complete output, the comparison with the reference repository, then the commit and the version bump. Output already shown in the body is not repeated.
 6. **`## 练习`**: two to four questions. A short answer goes in `<details><summary>参考答案</summary>`; a long one goes in the companion repository, linked at the part's tag.
 7. **`## 下一篇`**: one paragraph: the problem this part leaves open and the link.
 
@@ -195,7 +202,6 @@ End with `## 参考资料` when the post relies on external documents. Link prim
 
 > [!NOTE] 本篇检查点
 > - 版本：[`v0.5.0`](https://github.com/bfmhno3/<project>/tree/v0.5.0)，相对上一篇的[全部改动](https://github.com/bfmhno3/<project>/compare/v0.4.0...v0.5.0)。
-> - 你会写出：<一句话>。
 > - 前置：[第 4 篇](/posts/<slug>/)，需要 <具体概念>。
 > - 还会再改的文件：<文件，或“没有”>。
 
@@ -205,7 +211,7 @@ End with `## 参考资料` when the post relies on external documents. Link prim
 
 ## 检查点
 
-<运行检查的命令和完整输出。>
+<整体验证的命令和完整输出，例如 `just ch05`。>
 
 和参考仓库逐个文件对照：
 
@@ -306,7 +312,8 @@ If the project has a manifest with a version, add the command that updates it to
 ## Before publishing
 
 - [ ] I ran every command in the post, in order, in a clean directory, and pasted the output unedited.
-- [ ] Every command shows its output or says that it prints nothing.
+- [ ] Every section serves the one question of the post, and the body has at most ten `##` sections.
+- [ ] No output is missing or shortened, and no prose restates it.
 - [ ] The Gist or repository link is pinned and public.
 - [ ] Equal alternatives are in code groups with the same labels, values, and order.
 - [ ] The opening shows a concrete result, and the ending does not recap.

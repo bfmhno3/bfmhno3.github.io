@@ -23,9 +23,9 @@ rg -n '/posts/<slug>/#|\]\(#' src/content/posts
 | `前言`, `引言` | Drop the heading; the text becomes the opening |
 | `总结`, `写在最后` | Delete the recap. Keep a next step or an open question under a heading that names it |
 | `让我意外的事` and variants | Move each item to the section where it happens. Delete it if that section already says it |
-| `跑一遍`, `本篇文件`, `实验清单` | Merge into `## 检查点`: the commands with their output, and the comparison with the reference repository. Delete the file inventory |
+| `跑一遍`, `本篇文件`, `实验清单` | Merge into `## 检查点`: the command that verifies the whole part with its output, and the comparison with the reference repository. Delete the file inventory |
 | `动手清单` | Delete. Each step already appears in the section that performs it |
-| Long `本篇检查点` with file counts and feature lists | At most four bullets, as in the template |
+| Long `本篇检查点` with file counts and feature lists | The three bullets of the template |
 | `完整源码` in `<details>` or at the end | A link to the file at the post's tag. For a standalone post, a Gist |
 | One heading per language for the same function | One code group per function |
 | `head` or `tail` used only to shorten output | The full output |
