@@ -106,7 +106,6 @@ The schema is in `src/content.config.ts`.
   - Quotes in Chinese text use curly quotes `“”` (and `‘’` for nested quotes), including quoted English terms. Straight `"` and `'` are only for code and for whole English sentences.
   - Do not use em dashes (`—`) or Chinese dashes (`——`). Rewrite with a comma, colon, or parentheses.
   - Book and article titles may use `《》`.
-  - Existing posts that still use straight quotes are migrated in a separate change. When editing a post, do not mix both styles inside one paragraph.
 - Inline math: `$f(x)$`. Block math: `$$` on separate lines.
 - Diagrams: fenced `mermaid` blocks.
 - Code tabs: `::: code-group`, for equivalent code in several languages. Syntax in [`docs/code-groups.md`](docs/code-groups.md), usage rules in [`docs/writing-style.md`](docs/writing-style.md).
