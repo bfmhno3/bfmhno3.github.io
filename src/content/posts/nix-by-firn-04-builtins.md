@@ -936,7 +936,7 @@ sequenceDiagram
     E->>S: 构建 gen.drv（求值暂停）
     S-->>E: /nix/store/...-gen
     E->>S: 读取内容
-    E->>E: 继续求值 { x = 42; }
+    E->>E: 继续求值 { x = 42#59; }
 ```
 
 上一节讲字符串上下文时我埋了一个伏笔：求值器怎么知道“这个路径还没构建”？答案就是上下文。`import` 的第一步是 [`realisePath`](https://github.com/NixOS/nix/blob/2.34.9/src/libexpr/primops.cc#L161)，它把参数字符串的上下文交给 [`realiseContext`](https://github.com/NixOS/nix/blob/2.34.9/src/libexpr/primops.cc#L70)，后者遍历上下文里的每个元素，把需要的 derivation 都构建出来。你在下面的错误里会看到这个名字：`while realising the context of path`。
