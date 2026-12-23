@@ -109,6 +109,7 @@ The schema is in `src/content.config.ts`.
   - Existing posts that still use straight quotes are migrated in a separate change. When editing a post, do not mix both styles inside one paragraph.
 - Inline math: `$f(x)$`. Block math: `$$` on separate lines.
 - Diagrams: fenced `mermaid` blocks.
+- Code tabs: `::: code-group`, for equivalent code in several languages. Syntax in [`docs/code-groups.md`](docs/code-groups.md), usage rules in [`docs/writing-style.md`](docs/writing-style.md).
 - Admonitions: GitHub Alert syntax, for example `> [!NOTE] Note`. Types: `NOTE`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`.
 - GitHub repository card: `::github{repo="CuteLeaf/Firefly"}`.
 - Spoiler: `:spoiler[hidden **text**]`.
@@ -117,11 +118,11 @@ The schema is in `src/content.config.ts`.
 
 ### Writing Technical Posts
 
-- Follow the voice and structure in [`.agents/skills/andrej-karpathy/SKILL.md`](.agents/skills/andrej-karpathy/SKILL.md); read it before drafting. This file wins on conflict.
-- When dispatching a subagent to write a post, make it read that SKILL in the task prompt.
+- Structure follows [`docs/writing-style.md`](docs/writing-style.md): standalone posts, series, code groups, Gists, companion repositories, publishing checklist. Voice follows [`.agents/skills/andrej-karpathy/SKILL.md`](.agents/skills/andrej-karpathy/SKILL.md). Read both before drafting. On conflict: this file, then the guide, then the SKILL.
+- When dispatching a subagent to write a post, make it read both files in the task prompt.
 - Start from a runnable experiment or a concrete problem. The `description` states what was done and with which versions (for example "我用 Linux 6.18 写了一个双文件外部模块"), not a topic overview.
 - Record the environment: OS, tool and compiler versions, flags, hardware when relevant.
-- Back every behavioral claim with a command and its real output. Remove or flag unverified claims.
+- Back every behavioral claim with a command and its complete, real output. Remove or flag unverified claims.
 - Write in the first person ("我"). Do not use "笔者" or "小编".
 - Explain the mechanism and the reason, not only the API.
 - For AI-assisted drafts, run every code block and re-check every version number and fact before publishing.
